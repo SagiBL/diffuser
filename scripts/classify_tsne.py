@@ -637,6 +637,12 @@ def main():
         default=True,
         help="Also generate a 2D spatial plot of trajectories colored by group. Enabled by default.",
     )
+    parser.add_argument(
+        "--trajectories_only",
+        action="store_true",
+        default=False,
+        help="Only generate and save the combined trajectories_clustered.png plot (skip t-SNE plot and CSV).",
+    )
 
     args = parser.parse_args()
 
@@ -698,6 +704,18 @@ def main():
         mean_d = float(np.mean(distances[assignments == k, k])) if count > 0 else 0.0
         print(f"  Group {k} (Anchor {aid:4d}): {count:4d} samples ({pct:5.1f}%) | Mean Distance: {mean_d:.4f}")
     print("-" * 70)
+
+    if args.trajectories_only:
+        traj_save_path = args.save_path or os.path.join(waypoints_dir, "trajectories_clustered.png")
+        plot_classified_trajectories(
+            waypoints=waypoints,
+            run_ids=run_ids,
+            anchor_ids=anchors,
+            assignments=assignments,
+            save_path=traj_save_path,
+        )
+        print(f"\nProcessing complete! Saved combined trajectory plot to:\n    {traj_save_path}")
+        return
 
     # 5. Save CSV Results
     csv_path = args.csv_path or os.path.join(waypoints_dir, "classification_results.csv")

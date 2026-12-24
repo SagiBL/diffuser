@@ -114,6 +114,10 @@ def parse_args():
                         help='Start at t=T-2 (t=254) instead of t=255 to avoid the cosine beta[255]=0.999 cliff')
     parser.add_argument('--karras_rho', type=float, default=7.0,
                         help='Exponent rho for Karras sigma schedule (default: 7.0)')
+    parser.add_argument('--custom_timesteps', type=str, default=None,
+                        help='Optional comma-separated descending integer timesteps (e.g. from calibrate_ays.py: "255,253,240,190,120,55,20,10")')
+    parser.add_argument('--ays_json', type=str, default=None,
+                        help='Optional path to logs/ays_calibration/best_config.json to auto-load the recommended AYS solver & timesteps')
 
     # Initialization options (random noise vs SDEdit straight-line warm start)
     parser.add_argument('--init_method', type=str, default='noise',
@@ -133,12 +137,16 @@ def parse_args():
                         help='Maximum timestep t for RePaint harmonization window (default: 245)')
 
     # Output selection
-    parser.add_argument('--highlight_step', type=int, default=64,
-                        help='Also collect the step closest to elapsed=N (t=T-1-N, default 64 -> t=191) into <save_dir>/step_<N>/ (set -1 to disable)')
+    parser.add_argument('--highlight_step', type=int, default=77,
+                        help='Target elapsed step N (t=T-1-N, default 77 -> t=178) saved into <save_dir>/step_<N>/ and <save_dir>/step_<N>_waypoints/')
+    parser.add_argument('--save_all_steps', action='store_true', default=False,
+                        help='If set, also render and save ALL intermediate steps into per-sample estimator_eval_<id>/ folders. By default, only saves the highlight step image and waypoints.')
     parser.add_argument('--sample_indices', type=str, default=None,
                         help='Optional comma-separated sample indices to render (e.g. "0,1,2"). Defaults to all samples in batch.')
     parser.add_argument('--save_npy', action='store_true', default=False,
-                        help='Also save the unnormalized x_0_hat sequence as x0_estimators.npy in each sample folder.')
+                        help='When --save_all_steps is set, also save full x0_estimators.npy in each sample folder.')
+    parser.add_argument('--highlight_npy_only', action='store_true', default=False,
+                        help='Fast mode: skip PNG rendering and only save {sample_idx}_waypoints.npy into <save_dir>/step_<highlight_step>_waypoints/.')
     return parser.parse_args()
 
 
@@ -601,6 +609,18 @@ def main():
     else:
         selected_indices = list(range(args.batch_size))
 
+    # Optional: load recommended AYS solver & timesteps directly from best_config.json
+    custom_ts = None
+    if args.ays_json is not None:
+        import json
+        ays_data = json.load(open(args.ays_json, 'r'))
+        rec = ays_data.get('recommended_knee', ays_data)
+        args.solver = rec['solver']
+        custom_ts = [int(t) for t in rec['timesteps']]
+        print(f'[ eval_estimator_strided ] Loaded AYS config from {args.ays_json}: solver={args.solver}, timesteps={custom_ts}')
+    elif args.custom_timesteps is not None:
+        custom_ts = [int(t.strip()) for t in args.custom_timesteps.split(',') if t.strip()]
+
     # Configure initialization (standard Gaussian noise vs SDEdit straight-line warm start)
     x_init = None
     t_start = args.warm_start_t
@@ -615,15 +635,20 @@ def main():
             device=diffusion.betas.device,
         )
 
-    timesteps_seq = build_timestep_schedule(
-        alphas_cumprod=diffusion.alphas_cumprod,
-        schedule=args.schedule,
-        n_steps=args.n_steps,
-        diffusion_stride=args.diffusion_stride,
-        skip_t255=args.skip_t255,
-        karras_rho=args.karras_rho,
-        t_start=t_start,
-    )
+    if custom_ts is not None:
+        timesteps_seq = custom_ts
+        schedule_label = 'ays_custom'
+    else:
+        timesteps_seq = build_timestep_schedule(
+            alphas_cumprod=diffusion.alphas_cumprod,
+            schedule=args.schedule,
+            n_steps=args.n_steps,
+            diffusion_stride=args.diffusion_stride,
+            skip_t255=args.skip_t255,
+            karras_rho=args.karras_rho,
+            t_start=t_start,
+        )
+        schedule_label = args.schedule
 
     if args.solver == 'ddpm':
         effective_eta = 1.0
@@ -634,12 +659,31 @@ def main():
     else:  # ddim
         effective_eta = 0.0 if args.eta is None else args.eta
 
+    # Pre-determine highlight step index (so we can stop sampling early when --save_all_steps is False)
+    highlight_dir = None
+    highlight_wp_dir = None
+    highlight_target_idx = None
+    if args.highlight_step is not None and args.highlight_step >= 0:
+        highlight_dir = os.path.join(args.save_dir, f'step_{args.highlight_step}')
+        highlight_wp_dir = os.path.join(args.save_dir, f'step_{args.highlight_step}_waypoints')
+        target_t = (diffusion.n_timesteps - 1) - args.highlight_step
+        highlight_target_idx = min(
+            range(len(timesteps_seq)),
+            key=lambda i: abs(timesteps_seq[i] - target_t),
+        )
+
+    n_strided = len(timesteps_seq)
+    run_timesteps_seq = timesteps_seq
+    if not args.save_all_steps and highlight_target_idx is not None:
+        # Only need to sample up to highlight_target_idx (exact same estimator, ~2x faster!)
+        run_timesteps_seq = timesteps_seq[: highlight_target_idx + 1]
+
     print(
         f'[ eval_estimator_strided ] init={args.init_method} (t_start={timesteps_seq[0]}, noise_scale={args.warm_start_noise_scale}) | '
-        f'solver={args.solver} | schedule={args.schedule} | '
-        f'n_steps={len(timesteps_seq)} | eta={effective_eta} | repaint_steps={args.repaint_steps} | '
+        f'solver={args.solver} | schedule={schedule_label} | '
+        f'n_steps={len(run_timesteps_seq)}/{n_strided} | eta={effective_eta} | repaint_steps={args.repaint_steps} | '
         f'skip_t255={args.skip_t255} | batch_size={args.batch_size} | seed={args.seed}\n'
-        f'  schedule timesteps: {timesteps_seq}'
+        f'  running timesteps: {run_timesteps_seq}'
     )
 
     # Fix seed right before sampling so initial noise matches eval_estimator.py
@@ -650,7 +694,7 @@ def main():
         diffusion=diffusion,
         cond=cond,
         batch_size=args.batch_size,
-        timesteps_seq=timesteps_seq,
+        timesteps_seq=run_timesteps_seq,
         solver=args.solver,
         eta=args.eta,
         repaint_steps=max(0, int(args.repaint_steps)),
@@ -665,24 +709,43 @@ def main():
     action_dim = dataset.normalizer.action_dim
     os.makedirs(args.save_dir, exist_ok=True)
 
-    # Find which strided timestep is closest to highlight_step (e.g. elapsed=64 -> t=191)
-    highlight_dir = None
-    highlight_target_idx = None
-    if args.highlight_step is not None and args.highlight_step >= 0:
-        highlight_dir = os.path.join(args.save_dir, f'step_{args.highlight_step}')
-        os.makedirs(highlight_dir, exist_ok=True)
-        target_t = (diffusion.n_timesteps - 1) - args.highlight_step
-        highlight_target_idx = min(
-            range(len(estimators)),
-            key=lambda i: abs(estimators[i][2] - target_t),
-        )
-        hl_elapsed, hl_t = estimators[highlight_target_idx][1], estimators[highlight_target_idx][2]
+    if highlight_dir is not None and highlight_target_idx is not None:
+        os.makedirs(highlight_wp_dir, exist_ok=True)
+        if not args.highlight_npy_only:
+            os.makedirs(highlight_dir, exist_ok=True)
+        hl_strided_idx, hl_elapsed, hl_t, hl_x_recon_np = estimators[highlight_target_idx]
         print(
-            f'[ eval_estimator_strided ] Highlight folder {highlight_dir} -> '
-            f'closest step to elapsed={args.highlight_step} (t={target_t}) is step_{hl_elapsed:03d}_t{hl_t:03d}'
+            f'[ eval_estimator_strided ] Saving highlight step_{hl_elapsed:03d}_t{hl_t:03d} ->\n'
+            f'  waypoints: {highlight_wp_dir}\n'
+            f'  images   : {highlight_dir if not args.highlight_npy_only else "(skipped via --highlight_npy_only)"}'
         )
 
-    n_strided = len(timesteps_seq)
+    if not args.save_all_steps:
+        if highlight_dir is None or highlight_target_idx is None:
+            raise ValueError('Must set --highlight_step >= 0 unless --save_all_steps is enabled')
+        hl_strided_idx, hl_elapsed, hl_t, hl_x_recon_np = estimators[highlight_target_idx]
+        for idx_pos, sample_idx in enumerate(selected_indices):
+            norm_obs = hl_x_recon_np[sample_idx, :, action_dim:]
+            obs = dataset.normalizer.unnormalize(norm_obs, 'observations')
+            np.save(os.path.join(highlight_wp_dir, f'{sample_idx}_waypoints.npy'), obs)
+
+            if not args.highlight_npy_only:
+                img = renderer.renders(
+                    obs.copy(),
+                    title=f'Sample {sample_idx} ({args.solver}/{schedule_label}) | t={hl_t} ({hl_strided_idx + 1}/{n_strided})',
+                )
+                hl_path = os.path.join(
+                    highlight_dir,
+                    f'estimator_eval_{sample_idx}_step_{hl_elapsed:03d}_t{hl_t:03d}.png',
+                )
+                imageio.imsave(hl_path, img)
+
+            if (idx_pos + 1) % 50 == 0 or idx_pos == len(selected_indices) - 1:
+                print(f'  -> Processed {idx_pos + 1}/{len(selected_indices)} samples')
+
+        print('[ eval_estimator_strided ] Done!')
+        return
+
     print(
         f'[ eval_estimator_strided ] Rendering {len(estimators)} estimator images '
         f'for {len(selected_indices)} sample(s) into {args.save_dir}...'
@@ -702,7 +765,7 @@ def main():
 
             img = renderer.renders(
                 obs.copy(),
-                title=f'Sample {sample_idx} ({args.solver}/{args.schedule}) | t={t_val} ({strided_idx + 1}/{n_strided})',
+                title=f'Sample {sample_idx} ({args.solver}/{schedule_label}) | t={t_val} ({strided_idx + 1}/{n_strided})',
             )
             out_path = os.path.join(sample_dir, f'step_{elapsed_step:03d}_t{t_val:03d}.png')
             imageio.imsave(out_path, img)
@@ -713,6 +776,7 @@ def main():
                     f'estimator_eval_{sample_idx}_step_{elapsed_step:03d}_t{t_val:03d}.png',
                 )
                 imageio.imsave(hl_path, img)
+                np.save(os.path.join(highlight_wp_dir, f'{sample_idx}_waypoints.npy'), obs)
 
         if args.save_npy:
             np.save(os.path.join(sample_dir, 'x0_estimators.npy'), np.stack(unnorm_obs_list, axis=0))
